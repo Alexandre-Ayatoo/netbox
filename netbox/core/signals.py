@@ -7,7 +7,7 @@ from django.core.signals import request_finished
 from django.db import transaction
 from django.db.models import CASCADE, RESTRICT
 from django.db.models.fields.reverse_related import ManyToManyRel, ManyToOneRel
-from django.db.models.signals import m2m_changed, post_migrate, post_save, pre_delete
+from django.db.models.signals import m2m_changed, post_migrate, post_save, pre_delete, pre_save
 from django.dispatch import Signal, receiver
 from django.utils.translation import gettext_lazy as _
 from django.utils.translation import ngettext
@@ -90,6 +90,19 @@ def update_object_types(sender, **kwargs):
 _signals_received = local()
 
 
+@receiver(pre_save)
+def snapshot_unsnapshotted_object(sender, instance, raw=False, using=None, **kwargs):
+    """
+    Generate a pre-change snapshot from the database for an existing object being saved without one.
+    """
+    if raw or not isinstance(instance, ChangeLoggingMixin) or current_request.get() is None:
+        return
+    if instance._state.adding or instance.pk is None or hasattr(instance, '_prechange_snapshot'):
+        return
+
+    instance.snapshot_from_db(using=using)
+
+
 @receiver((post_save, m2m_changed))
 def handle_changed_object(sender, instance, **kwargs):
     """
@@ -135,6 +148,7 @@ def handle_changed_object(sender, instance, **kwargs):
         OBJECT_DELETED: ObjectChangeActionChoices.ACTION_DELETE,
     }[event_type]
     objectchange = instance.to_objectchange(action)
+    object_change_id = None
     # If this is a many-to-many field change, check for a previous ObjectChange instance recorded
     # for this object by this request and update it
     if m2m_changed and (
@@ -146,10 +160,12 @@ def handle_changed_object(sender, instance, **kwargs):
     ):
         prev_change.postchange_data = objectchange.postchange_data
         prev_change.save()
+        object_change_id = prev_change.pk
     elif objectchange and objectchange.has_changes:
         objectchange.user = request.user
         objectchange.request_id = request.id
         objectchange.save()
+        object_change_id = objectchange.pk
 
     # Ensure that we're working with fresh M2M assignments
     if m2m_changed:
@@ -157,8 +173,12 @@ def handle_changed_object(sender, instance, **kwargs):
 
     # Enqueue the object for event processing
     queue = events_queue.get()
-    enqueue_event(queue, instance, request, event_type)
+    enqueue_event(queue, instance, request, event_type, object_change_id=object_change_id)
     events_queue.set(queue)
+
+    # Discard a snapshot read from the database only once the event has captured it
+    if instance.__dict__.pop('_prechange_snapshot_from_db', False):
+        instance.__dict__.pop('_prechange_snapshot', None)
 
     # Increment metric counters
     if event_type == OBJECT_CREATED:
@@ -168,7 +188,7 @@ def handle_changed_object(sender, instance, **kwargs):
 
 
 @receiver(pre_delete)
-def handle_deleted_object(sender, instance, **kwargs):
+def handle_deleted_object(sender, instance, using=None, **kwargs):
     """
     Fires when an object is deleted.
     """
@@ -200,6 +220,7 @@ def handle_deleted_object(sender, instance, **kwargs):
     _signals_received.pre_delete.add(signature)
 
     # Record an ObjectChange if applicable
+    object_change_id = None
     if hasattr(instance, 'to_objectchange'):
         if hasattr(instance, 'snapshot') and not getattr(instance, '_prechange_snapshot', None):
             instance.snapshot()
@@ -207,6 +228,7 @@ def handle_deleted_object(sender, instance, **kwargs):
         objectchange.user = request.user
         objectchange.request_id = request.id
         objectchange.save()
+        object_change_id = objectchange.pk
 
     # Django does not automatically send an m2m_changed signal for the reverse direction of a
     # many-to-many relationship (see https://code.djangoproject.com/ticket/17688), so we need to
@@ -232,7 +254,7 @@ def handle_deleted_object(sender, instance, **kwargs):
                 # change logging
                 continue
             related_object_type = ContentType.objects.get_for_model(related_model)
-            for obj in related_model.objects.filter(**{related_field_name: instance.pk}):
+            for obj in related_model.objects.using(using).filter(**{related_field_name: instance.pk}):
                 # Skip any related object that is itself being deleted as part of this same
                 # operation (e.g. a sibling caught up in the same cascade). Its deletion has
                 # already been recorded, so nulling the FK and saving here would record an
@@ -253,11 +275,16 @@ def handle_deleted_object(sender, instance, **kwargs):
                     getattr(obj, related_field_name).remove(instance)
                 elif type(relation) is ManyToOneRel and relation.null and relation.on_delete not in (CASCADE, RESTRICT):
                     setattr(obj, related_field_name, None)
-                    obj.save()
+                    # Prevent recreation of concurrently deleted objects without aborting the deletion transaction
+                    try:
+                        with transaction.atomic(using=using):
+                            obj.save(using=using, force_update=True)
+                    except related_model.NotUpdated:
+                        continue
 
     # Enqueue the object for event processing
     queue = events_queue.get()
-    enqueue_event(queue, instance, request, OBJECT_DELETED)
+    enqueue_event(queue, instance, request, OBJECT_DELETED, object_change_id=object_change_id)
     events_queue.set(queue)
 
     # Increment metric counters

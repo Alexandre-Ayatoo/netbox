@@ -2,8 +2,10 @@ from django import forms
 from django.utils.translation import gettext_lazy as _
 
 from dcim.models import *
+from netbox.context import current_request
 from netbox.forms import NetBoxModelForm
 from netbox.forms.mixins import OwnerMixin
+from utilities.exceptions import PermissionsViolation
 from utilities.forms.fields import (
     DynamicModelChoiceField,
     DynamicModelMultipleChoiceField,
@@ -382,13 +384,39 @@ class VirtualChassisCreateForm(OwnerMixin, NetBoxModelForm):
             'initial_position', 'tags',
         ]
 
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+
+        # Assigning members modifies them, so limit choices to devices the user can change
+        self._member_change_queryset = None
+        if request := current_request.get():
+            self._member_change_queryset = Device.objects.restrict(request.user, 'change')
+            self.fields['members'].queryset = self.fields['members'].queryset.restrict(request.user, 'change')
+
+    def clean_members(self):
+        members = self.cleaned_data['members']
+        for member in members:
+            if member.virtual_chassis_id is not None:
+                raise forms.ValidationError(
+                    _("Device {device} is already assigned to a virtual chassis.").format(device=member)
+                )
+        return members
+
     def clean(self):
         super().clean()
 
-        if self.cleaned_data['members'] and self.cleaned_data['initial_position'] is None:
+        members = self.cleaned_data.get('members')
+        if members and self.cleaned_data['initial_position'] is None:
             raise forms.ValidationError({
                 'initial_position': _("A position must be specified for the first VC member.")
             })
+
+        # Members are saved without full_clean(), so check cross-chassis LAGs here
+        for member in members or []:
+            try:
+                member.clean_vc_lag_membership(members=members)
+            except forms.ValidationError as e:
+                raise forms.ValidationError({'members': e.messages})
 
     def save(self, *args, **kwargs):
         instance = super().save(*args, **kwargs)
@@ -401,5 +429,11 @@ class VirtualChassisCreateForm(OwnerMixin, NetBoxModelForm):
                 member.virtual_chassis = instance
                 member.vc_position = i
                 member.save()
+
+            # Check that each member still conforms with any assigned object-level permissions
+            if self._member_change_queryset is not None:
+                members = self.cleaned_data['members']
+                if self._member_change_queryset.filter(pk__in=[m.pk for m in members]).count() != len(members):
+                    raise PermissionsViolation()
 
         return instance

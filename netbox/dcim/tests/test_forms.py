@@ -1,9 +1,11 @@
 from unittest.mock import patch
 
+import yaml
 from django import forms
 from django.template.loader import render_to_string
 from django.test import TestCase
 
+from circuits.models import CircuitTermination
 from dcim.choices import (
     CableEndChoices,
     CableProfileChoices,
@@ -14,6 +16,7 @@ from dcim.choices import (
     LinkStatusChoices,
     PortTypeChoices,
     PowerOutletStatusChoices,
+    VirtualDeviceContextStatusChoices,
 )
 from dcim.forms import *
 from dcim.models import *
@@ -152,6 +155,30 @@ class DeviceTestCase(TestCase):
         self.assertTrue(form.is_valid())
         self.assertTrue(form.save())
 
+    def test_vc_member_removal_blocked_by_cross_chassis_lag(self):
+        device1 = Device.objects.get(name='Device 1')
+        device2 = Device.objects.create(
+            name='Device 2', device_type=device1.device_type, role=device1.role, site=device1.site
+        )
+        vc = VirtualChassis.objects.create(name='VC 1', master=device1)
+        Device.objects.filter(pk=device1.pk).update(virtual_chassis=vc, vc_position=1)
+        Device.objects.filter(pk=device2.pk).update(virtual_chassis=vc, vc_position=2)
+        lag = Interface.objects.create(device=device1, name='lag0', type=InterfaceTypeChoices.TYPE_LAG)
+        Interface.objects.create(device=device2, name='eth0', type=InterfaceTypeChoices.TYPE_1GE_FIXED, lag=lag)
+
+        device2.refresh_from_db()
+        form = DeviceForm(instance=device2, data={
+            'name': device2.name,
+            'role': device2.role.pk,
+            'device_type': device2.device_type.pk,
+            'site': device2.site.pk,
+            'status': DeviceStatusChoices.STATUS_ACTIVE,
+            'virtual_chassis': None,
+            'vc_position': None,
+        })
+        self.assertFalse(form.is_valid())
+        self.assertIn('virtual_chassis', form.errors)
+
     def test_non_racked_device_with_face(self):
         form = DeviceForm(data={
             'name': 'New Device',
@@ -283,6 +310,80 @@ class ModuleTypeFormTestCase(TestCase):
 
                     module_type = form.save()
                     self.assertEqual(module_type.attribute_data, {'slots': value})
+
+
+class ModuleTypeImportFormTestCase(TestCase):
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.manufacturer = Manufacturer.objects.create(name='Manufacturer 1', slug='manufacturer-1')
+        other_manufacturer = Manufacturer.objects.create(name='Manufacturer 2', slug='manufacturer-2')
+        cls.global_type = ModuleBayType.objects.create(name='global-slot', slug='global-slot')
+        cls.manufacturer_type = ModuleBayType.objects.create(
+            manufacturer=cls.manufacturer, name='manufacturer-slot', slug='manufacturer-slot',
+        )
+        ModuleBayType.objects.create(name='manufacturer-slot', slug='manufacturer-slot')
+        cls.other_type = ModuleBayType.objects.create(
+            manufacturer=other_manufacturer, name='Other Bay', slug='other-bay',
+        )
+
+    def test_import_module_bay_types(self):
+        """Save global and manufacturer-specific bay types, preferring the latter when a name is shared."""
+        form = ModuleTypeImportForm(data={
+            'manufacturer': self.manufacturer.name,
+            'model': 'Imported Module',
+            'module_bay_types': ['global-slot', 'manufacturer-slot'],
+        })
+        self.assertTrue(form.is_valid(), form.errors)
+        module_type = form.save()
+        self.assertEqual(set(module_type.module_bay_types.all()), {self.global_type, self.manufacturer_type})
+
+    def test_invalid_module_bay_types(self):
+        """Reject names that are unknown or belong only to another manufacturer."""
+        for name in ('Unknown Bay', self.other_type.name):
+            with self.subTest(name=name):
+                form = ModuleTypeImportForm(data={
+                    'manufacturer': self.manufacturer.name,
+                    'model': 'Imported Module',
+                    'module_bay_types': [self.global_type.name, name],
+                })
+                self.assertFalse(form.is_valid())
+                self.assertEqual(form.errors.as_data()['module_bay_types'][0].code, 'invalid_choice')
+
+    def test_optional_module_bay_types(self):
+        """An omitted or empty bay type list leaves a new module type unconstrained."""
+        for extra_data in ({}, {'module_bay_types': []}):
+            with self.subTest(data=extra_data):
+                form = ModuleTypeImportForm(data={
+                    'manufacturer': self.manufacturer.name,
+                    'model': 'Imported Module',
+                    **extra_data,
+                })
+                self.assertTrue(form.is_valid(), form.errors)
+                module_type = form.save()
+                self.assertFalse(module_type.module_bay_types.exists())
+                module_type.delete()
+
+    def test_update_module_bay_types_without_manufacturer(self):
+        """Resolve bay types against the saved manufacturer when an update omits it."""
+        module_type = ModuleType.objects.create(manufacturer=self.manufacturer, model='Existing Module')
+        form = ModuleTypeImportForm(instance=module_type, data={'module_bay_types': ['manufacturer-slot']})
+        # BulkImportView removes unspecified fields when updating an existing object.
+        for name in list(form.fields):
+            if name not in form.data:
+                del form.fields[name]
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(list(form.save().module_bay_types.all()), [self.manufacturer_type])
+
+    def test_import_export_round_trip(self):
+        """Exporting and reimporting a module type preserves its bay type assignments."""
+        original = ModuleType.objects.create(manufacturer=self.manufacturer, model='Original Module')
+        original.module_bay_types.set([self.global_type, self.manufacturer_type])
+        data = yaml.safe_load(original.to_yaml())
+        data['model'] = 'Reimported Module'
+        form = ModuleTypeImportForm(data=data)
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertEqual(set(form.save().module_bay_types.all()), set(original.module_bay_types.all()))
 
 
 class ModuleTypeProfileDescriptionRenderingTestCase(TestCase):
@@ -637,6 +738,139 @@ class ModuleFormTestCase(TestCase):
         module = form.save()
         intake.refresh_from_db()
         self.assertEqual(intake.module, module)
+
+    def test_module_form_rejects_module_token_without_bay_position(self):
+        """Replication and adoption reject a {module} token in any resolved field when the bay has no position."""
+        interface_type = InterfaceTypeChoices.TYPE_1GE_FIXED
+        templates = (
+            (InterfaceTemplate, {'name': 'eth{module}', 'type': interface_type}),
+            (InterfaceTemplate, {'name': 'eth0', 'label': 'Port {module}', 'type': interface_type}),
+            (ModuleBayTemplate, {'name': 'Bay {module}'}),
+            (ModuleBayTemplate, {'name': 'Bay', 'label': 'Bay {module}'}),
+            (ModuleBayTemplate, {'name': 'Bay', 'position': '{module}'}),
+        )
+        for i, (template_model, attrs) in enumerate(templates, start=1):
+            module_type = ModuleType.objects.create(
+                manufacturer=self.module_type.manufacturer, model=f'Token No-Position Form Type {i}'
+            )
+            template_model.objects.create(module_type=module_type, **attrs)
+            for flags in ({'replicate_components': True}, {'adopt_components': True}):
+                with self.subTest(template=template_model.__name__, attrs=attrs, flags=flags):
+                    form = ModuleForm(data={
+                        'device': self.device.pk,
+                        'module_bay': self.bay_b.pk,
+                        'module_type': module_type.pk,
+                        'status': 'active',
+                        **flags,
+                    })
+                    self.assertFalse(form.is_valid())
+                    self.assertIn('no position defined', str(form.errors))
+
+    def test_module_form_rejects_module_token_depth_mismatch(self):
+        """Replication and adoption reject more {module} tokens in a resolved field than the bay depth."""
+        module_bay = ModuleBay.objects.create(device=self.device, name='Bay D', position='1')
+        interface_type = InterfaceTypeChoices.TYPE_1GE_FIXED
+        tokens = '{module}/{module}'
+        templates = (
+            (InterfaceTemplate, {'name': f'eth{tokens}', 'type': interface_type}),
+            (InterfaceTemplate, {'name': 'eth0', 'label': tokens, 'type': interface_type}),
+            (ModuleBayTemplate, {'name': tokens}),
+            (ModuleBayTemplate, {'name': 'Bay', 'label': tokens}),
+            (ModuleBayTemplate, {'name': 'Bay', 'position': tokens}),
+        )
+        for i, (template_model, attrs) in enumerate(templates, start=1):
+            module_type = ModuleType.objects.create(
+                manufacturer=self.module_type.manufacturer, model=f'Token Depth Form Type {i}'
+            )
+            template_model.objects.create(module_type=module_type, **attrs)
+            for flags in ({'replicate_components': True}, {'adopt_components': True}):
+                with self.subTest(template=template_model.__name__, attrs=attrs, flags=flags):
+                    form = ModuleForm(data={
+                        'device': self.device.pk,
+                        'module_bay': module_bay.pk,
+                        'module_type': module_type.pk,
+                        'status': 'active',
+                        **flags,
+                    })
+                    self.assertFalse(form.is_valid())
+                    self.assertIn('2 placeholders given', str(form.errors))
+
+    def test_module_form_adopt_only_creates_no_components(self):
+        """Adoption without replication adopts matching components and creates no others."""
+        adopt_type = ModuleType.objects.create(
+            manufacturer=self.module_type.manufacturer, model='Adopt Only Form Type'
+        )
+        InterfaceTemplate.objects.create(module_type=adopt_type, name='eth0', type=InterfaceTypeChoices.TYPE_1GE_FIXED)
+        InterfaceTemplate.objects.create(module_type=adopt_type, name='eth1', type=InterfaceTypeChoices.TYPE_1GE_FIXED)
+        interface = Interface.objects.create(
+            device=self.device, name='eth0', type=InterfaceTypeChoices.TYPE_1GE_FIXED
+        )
+        form = ModuleForm(data={
+            'device': self.device.pk,
+            'module_bay': self.bay_b.pk,
+            'module_type': adopt_type.pk,
+            'status': 'active',
+            'adopt_components': True,
+        })
+        self.assertTrue(form.is_valid(), form.errors)
+        module = form.save()
+        interface.refresh_from_db()
+        self.assertEqual(interface.module, module)
+        self.assertFalse(self.device.interfaces.filter(name='eth1').exists())
+
+    def test_module_form_adopt_only_rejects_component_of_another_module(self):
+        """Adoption without replication refuses a component that already belongs to another module."""
+        adopt_type = ModuleType.objects.create(
+            manufacturer=self.module_type.manufacturer, model='Owned Adopt Form Type'
+        )
+        InterfaceTemplate.objects.create(module_type=adopt_type, name='eth0', type=InterfaceTypeChoices.TYPE_1GE_FIXED)
+        Interface.objects.create(
+            device=self.device, module=self.module, name='eth0', type=InterfaceTypeChoices.TYPE_1GE_FIXED
+        )
+        form = ModuleForm(data={
+            'device': self.device.pk,
+            'module_bay': self.bay_b.pk,
+            'module_type': adopt_type.pk,
+            'status': 'active',
+            'adopt_components': True,
+        })
+        self.assertFalse(form.is_valid())
+        self.assertIn('already belongs to a module', str(form.errors))
+
+    def test_module_form_skips_template_checks_without_component_operations(self):
+        """Without replication or adoption, templates are neither checked nor instantiated."""
+        token_type = ModuleType.objects.create(
+            manufacturer=self.module_type.manufacturer, model='No Operations Form Type'
+        )
+        InterfaceTemplate.objects.create(
+            module_type=token_type, name='eth0', label='Port {module}', type=InterfaceTypeChoices.TYPE_1GE_FIXED
+        )
+        form = ModuleForm(data={
+            'device': self.device.pk,
+            'module_bay': self.bay_b.pk,
+            'module_type': token_type.pk,
+            'status': 'active',
+        })
+        self.assertTrue(form.is_valid(), form.errors)
+        module = form.save()
+        self.assertFalse(module.interfaces.exists())
+
+    def test_module_import_form_rejects_module_token_without_bay_position(self):
+        """Bulk import applies the module form's placeholder checks."""
+        token_type = ModuleType.objects.create(
+            manufacturer=self.module_type.manufacturer, model='Token Import Type'
+        )
+        InterfaceTemplate.objects.create(
+            module_type=token_type, name='eth0', label='Port {module}', type=InterfaceTypeChoices.TYPE_1GE_FIXED
+        )
+        form = ModuleImportForm(data={
+            'device': self.device.name,
+            'module_bay': self.bay_b.name,
+            'module_type': token_type.model,
+            'status': 'active',
+        })
+        self.assertFalse(form.is_valid())
+        self.assertIn('no position defined', str(form.errors))
 
 
 class VCPositionTokenFormTestCase(TestCase):
@@ -1089,6 +1323,29 @@ class InterfaceTestCase(TestCase):
         self.assertNotIn('tagged_vlans', form.cleaned_data.keys())
         self.assertNotIn('qinq_svlan', form.cleaned_data.keys())
 
+    def test_child_interface_preselects_every_parent_vdc(self):
+        """A child interface's form pre-selects every virtual device context of its parent."""
+        vdcs = (
+            VirtualDeviceContext(
+                device=self.device,
+                name='VDC 1',
+                identifier=1,
+                status=VirtualDeviceContextStatusChoices.STATUS_ACTIVE
+            ),
+            VirtualDeviceContext(
+                device=self.device,
+                name='VDC 2',
+                identifier=2,
+                status=VirtualDeviceContextStatusChoices.STATUS_ACTIVE
+            ),
+        )
+        VirtualDeviceContext.objects.bulk_create(vdcs)
+        self.interface.vdcs.set(vdcs)
+
+        form = InterfaceForm(initial={'device': self.device.pk, 'parent': self.interface.pk})
+
+        self.assertCountEqual([vdc.pk for vdc in form['vdcs'].field.queryset], [vdc.pk for vdc in vdcs])
+
 
 class CableTestCase(TestCase):
 
@@ -1122,6 +1379,14 @@ class CableTestCase(TestCase):
             PowerPort(device=cls.device_b, name='Power Port 2'),
         )
         PowerPort.objects.bulk_create(cls.power_ports)
+
+    def _make_edit_form(self):
+        cable = Cable(
+            a_terminations=[self.interfaces_a[0]],
+            b_terminations=[self.interfaces_b[1], self.interface_c],
+        )
+        cable.save()
+        return get_cable_form(Interface, Interface)(instance=Cable.objects.get(pk=cable.pk))
 
     def test_invalid_side_designation_raises_value_error(self):
         """_clean_side rejects a side other than 'a' or 'b' with ValueError."""
@@ -1458,6 +1723,62 @@ class CableTestCase(TestCase):
         })
         self.assertFalse(form.is_valid())
         self.assertIn('side termination not unique', str(form.errors.get('side_b_name')))
+
+    def test_edit_form_selects_every_device_terminating_an_end(self):
+        """The edit form selects every device terminating an end of the cable."""
+        form = self._make_edit_form()
+
+        self.assertCountEqual(
+            [device.pk for device in form['termination_b_device'].field.queryset],
+            [self.device_b.pk, self.device_c.pk]
+        )
+
+    def test_edit_form_names_the_device_of_each_termination(self):
+        """Each termination option names its device, so identically named interfaces stay distinct."""
+        html = str(self._make_edit_form()['b_terminations'])
+
+        for interface in (self.interfaces_b[1], self.interface_c):
+            self.assertInHTML(
+                f'<option value="{interface.pk}" data-parent="{interface.device}" selected>et-0/0/1</option>', html
+            )
+
+    def test_termination_fields_preserve_their_selection(self):
+        """Only the termination fields keep their selection when a parent selector changes."""
+        for termination_type, parent in (
+            (Interface, 'device'),
+            (PowerFeed, 'powerpanel'),
+            (CircuitTermination, 'circuit'),
+        ):
+            fields = get_cable_form(termination_type, termination_type)().fields
+            with self.subTest(termination_type=termination_type.__name__):
+                self.assertIn('data-preserve-selection', fields['b_terminations'].widget.attrs)
+                self.assertNotIn('data-preserve-selection', fields[f'termination_b_{parent}'].widget.attrs)
+
+    def test_edit_form_saves_terminations_outside_the_device_filter(self):
+        """Saving keeps every selected termination and its row, even when its device is not in the Device filter."""
+        cable = self._make_edit_form().instance
+        rows = CableTermination.objects.filter(cable=cable, cable_end=CableEndChoices.SIDE_B)
+        existing_rows = set(rows.values_list('pk', flat=True))
+        device_d = create_test_device('Device D', site=self.site)
+        interface_d = Interface.objects.create(
+            device=device_d, name='et-0/0/1', type=InterfaceTypeChoices.TYPE_1GE_FIXED
+        )
+        b_terminations = [self.interfaces_b[1], self.interface_c, interface_d]
+
+        form = get_cable_form(Interface, Interface)(instance=Cable.objects.get(pk=cable.pk), data={
+            'a_terminations_type': 'dcim.interface',
+            'b_terminations_type': 'dcim.interface',
+            'termination_a_device': [self.device_a.pk],
+            'termination_b_device': [device_d.pk],
+            'a_terminations': [self.interfaces_a[0].pk],
+            'b_terminations': [interface.pk for interface in b_terminations],
+            'status': LinkStatusChoices.STATUS_CONNECTED,
+        })
+        self.assertTrue(form.is_valid(), form.errors)
+        form.save()
+
+        self.assertCountEqual(Cable.objects.get(pk=cable.pk).b_terminations, b_terminations)
+        self.assertTrue(existing_rows.issubset(rows.values_list('pk', flat=True)))
 
 
 class SiteFormTestCase(TestCase):

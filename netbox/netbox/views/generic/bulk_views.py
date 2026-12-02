@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.contenttypes.fields import GenericForeignKey, GenericRel
-from django.core.exceptions import FieldDoesNotExist, ImproperlyConfigured, ObjectDoesNotExist, ValidationError
+from django.core.exceptions import FieldDoesNotExist, ImproperlyConfigured, ValidationError
 from django.db import IntegrityError, router, transaction
 from django.db.models import ManyToManyField, ProtectedError, RestrictedError
 from django.db.models.fields.reverse_related import ManyToManyRel
@@ -26,7 +26,7 @@ from extras.choices import CustomFieldUIEditableChoices
 from extras.models import CustomField, ExportTemplate
 from netbox.choices import ImportMethodChoices
 from netbox.forms.bulk_rename import NetBoxModelBulkRenameForm
-from netbox.models.features import ChangeLoggingMixin
+from netbox.models.features import ChangeLoggingMixin, model_is_public
 from netbox.object_actions import AddObject, BulkDelete, BulkEdit, BulkExport, BulkImport, BulkRename
 from utilities.error_handlers import handle_protectederror
 from utilities.exceptions import AbortRequest, AbortTransaction, PermissionsViolation
@@ -376,6 +376,7 @@ class BulkCreateView(GetReturnURLMixin, BaseMultiObjectView):
             # Reinstantiate the model form each time to avoid overwriting the same instance. Use a mutable
             # copy of the POST QueryDict so that we can update the target field value.
             model_form = self.model_form(self.get_model_form_data(form, request, value))
+            restrict_form_fields(model_form, request.user)
 
             # Validate each new object independently.
             if model_form.is_valid():
@@ -416,6 +417,7 @@ class BulkCreateView(GetReturnURLMixin, BaseMultiObjectView):
 
         form = self.form()
         model_form = self.model_form(initial=initial)
+        restrict_form_fields(model_form, request.user)
 
         # HTMX partial: only re-render the model form fields
         if htmx_partial(request):
@@ -430,6 +432,7 @@ class BulkCreateView(GetReturnURLMixin, BaseMultiObjectView):
         model = self.queryset.model
         form = self.form(request.POST)
         model_form = self.model_form(request.POST)
+        restrict_form_fields(model_form, request.user)
 
         # HTMX partial: only re-render the model form fields
         if htmx_partial(request):
@@ -477,13 +480,40 @@ class BulkImportView(GetReturnURLMixin, BaseMultiObjectView):
 
     Attributes:
         model_form: The form used to create each imported object
+        related_object_forms: A mapping of import field names to the forms used to create related objects
+        related_object_permissions: Permissions required to import related objects, by field name (defaults to
+            the add permission for the related model)
     """
     template_name = 'generic/bulk_import.html'
     model_form = None
     related_object_forms = dict()
+    related_object_permissions = dict()
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._related_object_permissions = self._get_related_object_permissions()
 
     def get_required_permission(self):
         return get_permission_for_model(self.queryset.model, 'add')
+
+    def _get_related_object_permissions(self):
+        """
+        Map each related object field to the permissions required to import it. Private models (e.g.
+        PortTemplateMapping) can't be assigned permissions, so the view must declare a stand-in for them.
+        """
+        permissions = {}
+        for field_name, related_object_form in self.related_object_forms.items():
+            model = related_object_form.Meta.model
+            if field_name in self.related_object_permissions:
+                perms = self.related_object_permissions[field_name]
+                permissions[field_name] = (perms,) if isinstance(perms, str) else tuple(perms)
+            elif model_is_public(model):
+                permissions[field_name] = (get_permission_for_model(model, 'add'),)
+            else:
+                raise ImproperlyConfigured(
+                    f"{self.__class__.__name__} must declare related_object_permissions for {field_name}."
+                )
+        return permissions
 
     def prep_related_object_data(self, parent, data):
         """
@@ -537,6 +567,19 @@ class BulkImportView(GetReturnURLMixin, BaseMultiObjectView):
                     )
                 )
 
+            # Require permission to create each type of related object being imported
+            model = related_object_form.Meta.model
+            enforce_permissions = model_is_public(model)
+            if related_objects:
+                for permission in self._related_object_permissions[field_name]:
+                    if not request.user.has_perm(permission):
+                        raise ValidationError(
+                            self._compile_form_errors(
+                                {field_name: [_("Permission {permission} is required.").format(permission=permission)]},
+                                index=parent_idx
+                            )
+                        )
+
             related_obj_pks = []
             for i, rel_obj_data in enumerate(related_objects, start=1):
                 if not isinstance(rel_obj_data, dict):
@@ -564,9 +607,15 @@ class BulkImportView(GetReturnURLMixin, BaseMultiObjectView):
                     )
 
             # Enforce object-level permissions on related objects
-            model = related_object_form.Meta.model
-            if model.objects.filter(pk__in=related_obj_pks).count() != len(related_obj_pks):
-                raise ObjectDoesNotExist
+            if enforce_permissions and related_obj_pks and hasattr(model.objects, 'restrict'):
+                permitted = model.objects.restrict(request.user, 'add').filter(pk__in=related_obj_pks)
+                if permitted.count() != len(related_obj_pks):
+                    raise ValidationError(
+                        self._compile_form_errors(
+                            {field_name: [PermissionsViolation.message]},
+                            index=parent_idx
+                        )
+                    )
 
         if is_background_request(request):
             request.job.logger.info(f'{_action} {obj}')
@@ -1334,15 +1383,16 @@ class BulkComponentCreateView(GetReturnURLMixin, BaseMultiObjectView):
         logger = logging.getLogger('netbox.views.BulkComponentCreateView')
         parent_model_name = self.parent_model._meta.verbose_name_plural
         model_name = self.queryset.model._meta.verbose_name_plural
+        parent_queryset = self.parent_model.objects.restrict(request.user, 'view')
 
         # Are we editing *all* objects in the queryset or just a selected subset?
         if request.POST.get('_all') and self.filterset is not None:
-            queryset = self.filterset(request.GET, self.parent_model.objects.only('pk'), request=request).qs
+            queryset = self.filterset(request.GET, parent_queryset.only('pk'), request=request).qs
             pk_list = [obj.pk for obj in queryset]
         else:
             pk_list = [int(pk) for pk in request.POST.getlist('pk')]
 
-        selected_objects = self.parent_model.objects.filter(pk__in=pk_list)
+        selected_objects = parent_queryset.filter(pk__in=pk_list)
         if not selected_objects:
             messages.warning(
                 request,
@@ -1352,7 +1402,11 @@ class BulkComponentCreateView(GetReturnURLMixin, BaseMultiObjectView):
         table = self.table(selected_objects, orderable=False)
 
         if '_create' in request.POST:
-            form = self.form(request.POST)
+            # Drop any selected parent objects which the user is not permitted to view
+            post_data = request.POST.copy()
+            post_data.setlist('pk', [obj.pk for obj in selected_objects])
+            form = self.form(post_data)
+            restrict_form_fields(form, request.user)
 
             if form.is_valid():
                 logger.debug("Form validation was successful")
@@ -1445,7 +1499,8 @@ class BulkComponentCreateView(GetReturnURLMixin, BaseMultiObjectView):
                 logger.debug("Form validation failed")
 
         else:
-            form = self.form(initial={'pk': pk_list})
+            form = self.form(initial={'pk': [obj.pk for obj in selected_objects]})
+            restrict_form_fields(form, request.user)
 
         return render(request, self.template_name, {
             'form': form,

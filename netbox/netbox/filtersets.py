@@ -20,6 +20,7 @@ from utilities import filters
 from utilities.constants import (
     FILTER_ARRAY_BASED_LOOKUP_MAP,
     FILTER_CHAR_BASED_LOOKUP_MAP,
+    FILTER_EMPTY_LOOKUP_MAP,
     FILTER_NEGATION_LOOKUP_MAP,
     FILTER_NUMERIC_BASED_LOOKUP_MAP,
     FILTER_TAG_LOOKUP_MAP,
@@ -63,6 +64,9 @@ class BaseFilterSet(django_filters.FilterSet):
     FILTER_DEFAULTS.update({
         models.AutoField: {
             'filter_class': filters.MultiValueNumberFilter
+        },
+        models.BigIntegerField: {
+            'filter_class': filters.MultiValueBigNumberFilter
         },
         models.CharField: {
             'filter_class': filters.MultiValueCharFilter
@@ -173,6 +177,7 @@ class BaseFilterSet(django_filters.FilterSet):
         if isinstance(existing_filter, (
             django_filters.ModelChoiceFilter,
             django_filters.ModelMultipleChoiceFilter,
+            filters.MultiValueContentTypeFilter,
         )):
             # These filter types support only negation
             return FILTER_NEGATION_LOOKUP_MAP
@@ -190,6 +195,10 @@ class BaseFilterSet(django_filters.FilterSet):
             filters.MultiValueCharFilter,
         )):
             return FILTER_CHAR_BASED_LOOKUP_MAP
+
+        if isinstance(existing_filter, django_filters.BooleanFilter) and hasattr(existing_filter, 'custom_field'):
+            # A boolean custom field may hold no value at all, so it supports only the empty lookup
+            return FILTER_EMPTY_LOOKUP_MAP
 
         return None
 
@@ -355,6 +364,11 @@ class NetBoxModelFilterSet(ChangeLoggedModelFilterSet):
                 # Add relevant additional lookups
                 additional_lookups = self.get_additional_lookups(filter_name, filter_instance)
                 custom_field_filters.update(additional_lookups)
+
+                # Always provide an empty lookup, including for filters which get no additional lookups
+                # (e.g. text fields using loose filter logic)
+                if f'{filter_name}__empty' not in custom_field_filters:
+                    custom_field_filters[f'{filter_name}__empty'] = custom_field.to_filter(lookup_expr='empty')
 
         self.filters.update(custom_field_filters)
 

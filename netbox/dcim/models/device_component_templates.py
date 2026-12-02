@@ -204,9 +204,9 @@ class ModularComponentTemplateModel(ComponentTemplateModel):
             # Reached only from Module._save_new(); AbortRequest is what the view/viewset catches.
             try:
                 positions = get_module_bay_positions(module.module_bay)
+                value = resolve_module_placeholder(value, positions)
             except ValueError as e:
                 raise AbortRequest(str(e)) from e
-            value = resolve_module_placeholder(value, positions)
         if has_vc:
             resolved_device = (module.device if module else None) or device
             value = self._resolve_vc_position(value, resolved_device)
@@ -1092,11 +1092,17 @@ class InventoryItemTemplate(LtreeModel, ComponentTemplateModel):
         verbose_name = _('inventory item template')
         verbose_name_plural = _('inventory item templates')
 
-    def instantiate(self, **kwargs):
-        parent = InventoryItem.objects.get(name=self.parent.name, **kwargs) if self.parent else None
+    def instantiate(self, parent=None, **kwargs):
+        """
+        Instantiate a new InventoryItem. `parent` is the InventoryItem instantiated from this template's parent.
+        If it is omitted, the parent is looked up by name.
+        """
+        if parent is None and self.parent:
+            parent = InventoryItem.objects.get(name=self.parent.name, **kwargs)
         if self.component:
             model = self.component.component_model
-            component = model.objects.get(name=self.component.name, **kwargs)
+            component_name = self.component.resolve_name(kwargs.get('module'), kwargs.get('device'))
+            component = model.objects.get(name=component_name, **kwargs)
         else:
             component = None
         return self.component_model(

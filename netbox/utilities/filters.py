@@ -25,6 +25,7 @@ __all__ = (
     'MultiValueTimeFilter',
     'MultiValueTimeZoneFilter',
     'MultiValueWWNFilter',
+    'NonUniqueModelMultipleChoiceFilter',
     'NullableCharFieldFilter',
     'NumericArrayFilter',
     'TreeNodeMultipleChoiceFilter',
@@ -66,6 +67,12 @@ def multivalue_field_factory(field_class):
 @extend_schema_field(OpenApiTypes.STR)
 class MultiValueCharFilter(django_filters.MultipleChoiceFilter):
     field_class = multivalue_field_factory(forms.CharField)
+
+    def get_filter_predicate(self, v):
+        # Match NULL values regardless of the lookup expression.
+        if v is None:
+            return {self.field_name: None}
+        return super().get_filter_predicate(v)
 
 
 @extend_schema_field(OpenApiTypes.DATE)
@@ -162,7 +169,6 @@ class MultiValueWWNFilter(InvalidValueFilterMixin, MultiValueCharFilter):
     pass
 
 
-@extend_schema_field(OpenApiTypes.STR)
 class TreeNodeMultipleChoiceFilter(django_filters.ModelMultipleChoiceFilter):
     """
     Filters for a set of Models, including all descendant models within a Tree.  Example: [<Region: R1>,<Region: R2>]
@@ -176,6 +182,20 @@ class TreeNodeMultipleChoiceFilter(django_filters.ModelMultipleChoiceFilter):
     def filter(self, qs, value):
         value = [node.get_descendants(include_self=True) if not isinstance(node, str) else node for node in value]
         return super().filter(qs, value)
+
+
+class NonUniqueModelMultipleChoiceFilter(django_filters.ModelMultipleChoiceFilter):
+    """
+    A ModelMultipleChoiceFilter for a non-unique to_field_name, which resolves each value to a single object.
+    """
+    def __init__(self, *args, **kwargs):
+        if not kwargs.get('to_field_name'):
+            raise ValueError(f"{self.__class__.__name__} requires to_field_name")
+        super().__init__(*args, **kwargs)
+
+    def get_queryset(self, request):
+        to_field_name = self.extra['to_field_name']
+        return super().get_queryset(request).order_by(to_field_name).distinct(to_field_name)
 
 
 class NullableCharFieldFilter(django_filters.CharFilter):
@@ -238,7 +258,7 @@ class MultiValueContentTypeFilter(MultiValueCharFilter):
             except (ValueError, ContentType.DoesNotExist):
                 continue
 
-        return qs.filter(
+        return self.get_method(qs)(
             **{
                 f'{self.field_name}__in': content_types,
             }

@@ -1,7 +1,7 @@
 import logging
 
+from django.contrib.contenttypes.models import ContentType
 from django.db import transaction
-from django.db.models import Q
 from django.db.models.signals import post_delete, post_save, pre_save
 from django.dispatch import receiver
 
@@ -15,17 +15,19 @@ from .models import (
     CablePath,
     CableTermination,
     Device,
+    FrontPort,
     Interface,
     Location,
     PathEndpoint,
     PortMapping,
     PowerPanel,
     Rack,
+    RearPort,
     VirtualChassis,
 )
 from .models.cables import trace_paths
 from .search import DeviceIndex
-from .utils import create_cablepaths, rebuild_cable_paths, rebuild_paths
+from .utils import compile_path_node, create_cablepaths, rebuild_cable_paths, rebuild_paths
 
 # The scope-relevant fields stashed before each model's save by cache_presave_scope_fields(),
 # so that the post_save handlers can tell whether the save actually changed any of them and
@@ -233,6 +235,7 @@ def assign_virtualchassis_master(instance, created, **kwargs):
     """
     if created and instance.master:
         master = Device.objects.get(pk=instance.master.pk)
+        master.snapshot()
         master.virtual_chassis = instance
         master.vc_position = 1
         master.save()
@@ -307,13 +310,19 @@ def retrace_cable_paths(instance, **kwargs):
 
 
 @receiver((post_delete, post_save), sender=PortMapping)
-def update_passthrough_port_paths(instance, **kwargs):
+def update_passthrough_port_paths(instance, update_fields=None, **kwargs):
     """
     When a PortMapping is created or deleted, retrace any CablePaths which traverse its front and/or rear ports.
     """
-    for cablepath in CablePath.objects.filter(
-        Q(_nodes__contains=instance.front_port) | Q(_nodes__contains=instance.rear_port)
-    ):
+    # Moving a module to another device changes only these fields; its connections are unchanged
+    if update_fields and set(update_fields) <= {'device', 'last_updated'}:
+        return
+    # Use port IDs because the ports may already have been deleted by the cascade
+    port_nodes = [
+        compile_path_node(ContentType.objects.get_for_model(FrontPort).pk, instance.front_port_id),
+        compile_path_node(ContentType.objects.get_for_model(RearPort).pk, instance.rear_port_id),
+    ]
+    for cablepath in CablePath.objects.filter(_nodes__overlap=port_nodes):
         cablepath.retrace()
 
 
@@ -497,5 +506,10 @@ def update_mac_address_interface(instance, created, raw, **kwargs):
     assign the MACAddress to the interface.
     """
     if created and not raw and instance.primary_mac_address:
+        # Keep any snapshot the caller took before making unsaved changes to the MAC address
+        if not hasattr(instance.primary_mac_address, '_prechange_snapshot'):
+            instance.primary_mac_address.snapshot()
         instance.primary_mac_address.assigned_object = instance
         instance.primary_mac_address.save()
+        # Discard the snapshot so that a later save of the MAC address takes a fresh one
+        instance.primary_mac_address.__dict__.pop('_prechange_snapshot', None)

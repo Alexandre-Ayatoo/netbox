@@ -1018,6 +1018,42 @@ class Device(
                 ).format(virtual_chassis=self.vc_master_for)
             })
 
+        # Validate cross-chassis LAGs only when virtual chassis membership changes
+        if self.pk:
+            stored_vc_id = Device.objects.filter(pk=self.pk).values_list('virtual_chassis_id', flat=True).first()
+            if self.virtual_chassis_id != stored_vc_id:
+                self.clean_vc_lag_membership()
+
+    def clean_vc_lag_membership(self, members=None):
+        """
+        Raise ValidationError if any interface would form a LAG with a device outside this device's virtual chassis.
+        `members` overrides the set of fellow chassis members (used when the chassis has not been saved yet).
+        """
+        lag_members = Interface.objects.filter(device=self, lag__isnull=False).exclude(lag__device=self)
+        lag_peers = Interface.objects.filter(lag__device=self).exclude(device=self)
+        if members is not None:
+            lag_members = lag_members.exclude(lag__device__in=members)
+            lag_peers = lag_peers.exclude(device__in=members)
+        elif self.virtual_chassis_id:
+            lag_members = lag_members.exclude(lag__device__virtual_chassis=self.virtual_chassis_id)
+            lag_peers = lag_peers.exclude(device__virtual_chassis=self.virtual_chassis_id)
+        interfaces = [
+            *lag_members.select_related('device', 'lag__device'),
+            *lag_peers.select_related('device', 'lag__device'),
+        ]
+        if interfaces:
+            # Cap the listed interfaces to keep the message readable
+            max_listed = 5
+            listed = ', '.join(f'{i.device}:{i} ({i.lag.device}:{i.lag})' for i in interfaces[:max_listed])
+            if len(interfaces) > max_listed:
+                listed += _(' (and {count} more)').format(count=len(interfaces) - max_listed)
+            raise ValidationError({
+                'virtual_chassis': _(
+                    'Virtual chassis membership cannot be changed while interfaces form a LAG with another device '
+                    'outside the virtual chassis: {interfaces}'
+                ).format(interfaces=listed)
+            })
+
     def _check_duplicate_component_names(self, components):
         """
         Check for duplicate component names after resolving {vc_position} placeholders.
@@ -1092,6 +1128,33 @@ class Device(
                     if hasattr(component, 'module_bay_types'):
                         component.module_bay_types.set(src.module_bay_types.db_manager(using).all())
 
+    def _instantiate_inventory_items(self):
+        """
+        Instantiate inventory items for the device from its DeviceType's inventory item templates. Templates are
+        processed parents first, and each item is saved before its children are instantiated beneath it.
+        """
+        using = self._state.db
+        # An ltree path sorts after the paths of its ancestors
+        templates = list(self.device_type.inventoryitemtemplates.using(using).order_by('path'))
+
+        # Names need only be unique among siblings. The unique constraint does not cover root templates, as their
+        # parent is NULL, so check for duplicates before creating anything.
+        keys = [(t.parent_id, t.name) for t in templates]
+        if duplicates := {name for parent_id, name in keys if keys.count((parent_id, name)) > 1}:
+            raise AbortRequest(
+                _("Duplicate inventory item names under the same parent: {names}").format(
+                    names=', '.join(sorted(duplicates))
+                )
+            )
+
+        items = {}
+        for template in templates:
+            item = template.instantiate(device=self, parent=items.get(template.parent_id))
+            if cf_defaults := CustomField.objects.get_defaults_for_model(InventoryItem):
+                item.custom_field_data = cf_defaults
+            item.save(using=using)
+            items[template.pk] = item
+
     def save(self, *args, **kwargs):
         is_new = not bool(self.pk)
 
@@ -1129,20 +1192,26 @@ class Device(
             # Disable bulk_create to accommodate MPTT
             self._instantiate_components(self.device_type.modulebaytemplates.all(), bulk_create=False)
             self._instantiate_components(self.device_type.devicebaytemplates.all())
-            # Disable bulk_create to accommodate MPTT
-            self._instantiate_components(self.device_type.inventoryitemtemplates.all(), bulk_create=False)
+            self._instantiate_inventory_items()
             # Interface parents & bridges have to be set after interface instantiation. Parents are applied first so
             # that channel subinterfaces validate against a populated parent.
             update_interface_parents(self, self.device_type.interfacetemplates.all())
             update_interface_bridges(self, self.device_type.interfacetemplates.all())
 
         # Update Site and Rack assignment for any child Devices
-        devices = Device.objects.filter(parent_bay__device=self)
+        using = self._state.db
+        devices = Device.objects.using(using).filter(parent_bay__device=self)
         for device in devices:
+            device.snapshot()
             device.site = self.site
             device.rack = self.rack
             device.location = self.location
-            device.save()
+            # Prevent recreation of concurrently deleted child devices without aborting this save
+            try:
+                with transaction.atomic(using=using):
+                    device.save(using=using, force_update=True)
+            except Device.NotUpdated:
+                continue
 
     @property
     def label(self):
@@ -1308,14 +1377,19 @@ class VirtualChassis(PrimaryModel):
                 set(interfaces),
             )
 
-        # Clear vc_position and vc_priority on member devices BEFORE calling super().delete()
-        # This must be done here because on_delete=SET_NULL executes before pre_delete signal
-        for device in self.members.all():
-            device.vc_position = None
-            device.vc_priority = None
-            device.save()
+        # Core's pre_delete handler detaches each member (clearing virtual_chassis) and records that change. Clear the
+        # now-meaningless position and priority afterwards, as a second change which is valid on its own.
+        using = kwargs.get('using') or router.db_for_write(self.__class__, instance=self)
+        member_ids = list(self.members.values_list('pk', flat=True))
+        with transaction.atomic(using=using):
+            ret = super().delete(*args, **kwargs)
+            for device in Device.objects.using(using).filter(pk__in=member_ids):
+                device.snapshot()
+                device.vc_position = None
+                device.vc_priority = None
+                device.save(using=using)
 
-        return super().delete(*args, **kwargs)
+        return ret
 
 
 class VirtualDeviceContext(PrimaryModel):

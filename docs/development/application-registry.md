@@ -26,20 +26,13 @@ A dictionary of model features (e.g. custom fields, tags, etc.) mapped to the fu
 
 Core model features are listed in the [features matrix](./models.md#features-matrix).
 
-### `models`
-
-!!! warning "Deprecated"
-    Usage of this key has been deprecated and will be removed in NetBox v4.7. Use `ObjectType.objects.public()` to find registered models.
-
-This key lists all models which have been registered in NetBox which are not designated for private use. (Setting `_netbox_private` to True on a model excludes it from this list.) As with individual features under `model_features`, models are organized by app label.
-
 ### `plugins`
 
 This store maintains all registered items for plugins, such as navigation menus, template extensions, etc.
 
 ### `request_processors`
 
-A list of context managers to invoke when processing a request e.g. in middleware or when executing a background job. Request processors can be registered with the `@register_request_processor` decorator.
+A list of context managers to invoke when processing a request e.g. in middleware or when executing a background job. Request processors can be registered with the `@register_request_processor` decorator. When a background job replays a request, a processor may raise `AbortRequest` while being entered to refuse it, and the job is marked as failed. For a live HTTP request, `AbortRequest` is treated like any other processor error: a warning is issued and the request proceeds. Refuse live requests from plugin middleware instead.
 
 ### `search`
 

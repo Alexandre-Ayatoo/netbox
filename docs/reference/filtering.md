@@ -50,6 +50,12 @@ GET /api/dcim/sites/?cf_foo=123
 
 Custom fields can be mixed with built-in fields to further narrow results. When creating a custom string field, the type of filtering selected (loose versus exact) determines whether partial or full matching is used.
 
+Boolean custom fields support the `empty` [lookup expression](#lookup-expressions), which matches objects holding no value for the field. A value of `false` is not considered empty. For example, the following query will return only sites where a boolean custom field named `managed` has not been set:
+
+```no-highlight
+GET /api/dcim/sites/?cf_managed__empty=true
+```
+
 ## Lookup Expressions
 
 Certain model fields also support filtering using additional lookup expressions. This allows
@@ -100,6 +106,11 @@ Here is an example of a lookup expression on a string field that will return all
 ```no-highlight
 GET /api/dcim/devices/?name__ic=switch
 ```
+
+!!! note "Filtering for null values"
+    The value `null` always matches a NULL value, regardless of the lookup expression. For
+    example, `name__ic=null` returns devices with no name, not devices whose name contains the
+    string "null".
 
 !!! note "Case-insensitive matching depends on the field's collation"
     Most `name` fields use a database collation which sorts them in natural order, so that

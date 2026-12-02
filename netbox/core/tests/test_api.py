@@ -521,7 +521,8 @@ class BackgroundTaskTestCase(RQQueueTestMixin, TestCase):
         # Re-enqueue the failed job and check that its status has been reset
         self.user.is_superuser = True
         self.user.save()
-        response = self.client.post(url, **self.header)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(url, **self.header)
         self.assertEqual(response.status_code, 200)
         job = RQ_Job.fetch(job.id, queue.connection)
         self.assertFalse(job.is_failed)
@@ -547,7 +548,8 @@ class BackgroundTaskTestCase(RQQueueTestMixin, TestCase):
         # Force-enqueue the deferred job
         self.user.is_superuser = True
         self.user.save()
-        response = self.client.post(url, **self.header)
+        with self.captureOnCommitCallbacks(execute=True):
+            response = self.client.post(url, **self.header)
         self.assertEqual(response.status_code, 200)
 
         # Check that job's status is updated correctly
@@ -563,6 +565,7 @@ class BackgroundTaskTestCase(RQQueueTestMixin, TestCase):
         # warning for this freshly-created (unregistered) worker; suppress the expected noise.
         with disable_logging():
             worker.prepare_job_execution(job)
+            execution = worker.prepare_execution(job)
         url = reverse('core-api:rqtask-stop', args=[job.id])
         self.assertEqual(job.get_status(), JobStatus.STARTED)
 
@@ -576,7 +579,7 @@ class BackgroundTaskTestCase(RQQueueTestMixin, TestCase):
         response = self.client.post(url, **self.header)
         self.assertEqual(response.status_code, 200)
         with disable_logging():
-            worker.monitor_work_horse(job, queue)  # Sets the job as Failed and removes from Started
+            worker.monitor_work_horse(job, queue, execution)  # Sets the job as Failed and removes from Started
         started_job_registry = StartedJobRegistry(queue.name, connection=queue.connection)
         self.assertEqual(len(started_job_registry), 0)
 
